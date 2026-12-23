@@ -12,6 +12,8 @@ pub mod store;
 #[cfg(windows)]
 pub mod engine;
 #[cfg(windows)]
+pub mod rest_window;
+#[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
 pub mod ui;

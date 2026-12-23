@@ -36,6 +36,7 @@ enum Section {
     Color,
     Brightness,
     Sleep,
+    Rest,
     Location,
     Settings,
 }
@@ -376,6 +377,19 @@ impl App {
             });
         });
 
+        let summary =
+            if c.rest.enabled { format!("每 {} 分钟", c.rest.work_minutes) } else { "关闭".into() };
+        self.section(ui, Section::Rest, "休息提醒", &summary, |_, ui| {
+            switch_row(ui, "定时提醒休息", &mut c.rest.enabled);
+            ui.add_enabled_ui(c.rest.enabled, |ui| {
+                let r = &mut c.rest;
+                slider(ui, "工作", &mut r.work_minutes, 5..=120, 5.0, |v| format!("{v:.0} 分钟"));
+                slider(ui, "休息", &mut r.rest_seconds, 10..=900, 10.0, |v| seconds(v as u32));
+                slider(ui, "推迟", &mut r.postpone_minutes, 1..=15, 1.0, |v| format!("{v:.0} 分钟"));
+            });
+            note(ui, "到点前 30 秒在右下角预告；离开电脑 5 分钟会重新计时；全屏游戏或视频时不打扰。");
+        });
+
         let light = schedule::daylight(c, now);
         let summary = match light {
             Daylight::Normal { rise, set } => format!("{} – {}", clock(rise), clock(set)),
@@ -658,6 +672,15 @@ fn note(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MUTED)).wrap());
 }
 
+/// 休息时长：整分钟显示“N 分钟”，否则“N 秒”或“M 分 S 秒”。
+fn seconds(v: u32) -> String {
+    match (v / 60, v % 60) {
+        (0, s) => format!("{s} 秒"),
+        (m, 0) => format!("{m} 分钟"),
+        (m, s) => format!("{m} 分 {s} 秒"),
+    }
+}
+
 fn switch_row(ui: &mut Ui, text: &str, on: &mut bool) -> bool {
     ui.horizontal(|ui| {
         ui.label(text);
@@ -727,6 +750,12 @@ fn section_icon(p: &Painter, c: Pos2, id: Section) {
             // 分两段画：闭合折线会在尖角处画出长刺。
             p.add(Shape::line(arc(c, 11.0, axis + 54.5, axis + 305.5).collect(), line));
             p.add(Shape::line(arc(c + offset, 9.0, axis - 95.3, axis - 264.7).collect(), line));
+        }
+        Section::Rest => {
+            // 钟面。
+            p.circle_stroke(c, 11.0, line);
+            p.line_segment([c, c + vec2(0.0, -7.0)], line);
+            p.line_segment([c, c + vec2(5.0, 0.0)], line);
         }
         Section::Location => {
             let top = c - vec2(0.0, 3.0);

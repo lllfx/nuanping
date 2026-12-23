@@ -3,6 +3,7 @@
 use crate::color::Ramp;
 use crate::controller::Backend;
 use crate::schedule::Now;
+use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::{io, thread, time::Duration};
@@ -14,14 +15,18 @@ use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVEN
 use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
-use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime, GetTickCount};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, ReleaseMutex, ResetEvent, SetEvent, WaitForSingleObject,
     EVENT_MODIFY_STATE,
 };
 use windows_sys::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::Magnification::{
     MagInitialize, MagSetFullscreenColorEffect, MagUninitialize, MAGCOLOREFFECT,
+};
+use windows_sys::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, MessageBoxW, PeekMessageW, TranslateMessage, MB_ICONERROR, MB_OK, MSG,
@@ -204,6 +209,29 @@ pub fn now() -> Now {
     let month = (local.wMonth as usize).clamp(1, 12);
     let day_of_year = before[month - 1] + local.wDay as u32 + (leap && month > 2) as u32;
     Now { day_of_year, minutes: minutes(&local), utc_offset_minutes }
+}
+
+// ---------- 休息提醒用到的状态 ----------
+
+/// 距离最后一次键盘鼠标输入的秒数。
+pub fn idle_seconds() -> u64 {
+    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: cbSize 已填好；失败时按“刚有输入”处理。
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return 0;
+    }
+    // 两个值都是开机后的毫秒数，约 49 天回绕一次，用回绕减法。
+    (unsafe { GetTickCount() }.wrapping_sub(info.dwTime) / 1000) as u64
+}
+
+/// 前台是全屏游戏、视频或演示，这时不打扰。
+pub fn fullscreen_busy() -> bool {
+    let mut state = 0;
+    // SAFETY: 只写入一个整数。
+    if unsafe { SHQueryUserNotificationState(&mut state) } != 0 {
+        return false;
+    }
+    matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
 }
 
 // ---------- 开机启动 ----------

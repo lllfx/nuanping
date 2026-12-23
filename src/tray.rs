@@ -2,8 +2,11 @@
 
 use crate::config::PRESETS;
 use crate::engine::Shared;
+use crate::rest::{RestConfig, Tick, Timer};
+use crate::rest_window::{self, CHOICE_POSTPONE, CHOICE_SKIP, WM_REST_CHOICE};
 use crate::shortcut::Action;
-use crate::win::wide;
+use crate::win::{self, wide};
+use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -48,6 +51,14 @@ const WM_SYNC_HOTKEYS: u32 = WM_APP + 2;
 const CMD_OPEN: usize = 1;
 const CMD_TOGGLE: usize = 2;
 const CMD_QUIT: usize = 3;
+const CMD_REST: usize = 4;
+const TIMER_ICON: usize = 1;
+const TIMER_REST: usize = 2;
+
+thread_local! {
+    /// 休息计时只在托盘线程里推进和读取。
+    static REST: RefCell<Option<Timer>> = const { RefCell::new(None) };
+}
 const CMD_PRESET: usize = 100;
 
 pub fn spawn(shared: Arc<Shared>, sender: Sender<Message>) {
@@ -109,8 +120,33 @@ pub fn pause_hotkeys(paused: bool) {
     sync_hotkeys();
 }
 
-/// 休息提醒相关的快捷键，由休息计时接手。
-fn on_rest_action(_action: Action) {}
+/// 改动休息计时并立即刷新画面。只在托盘线程调用。
+fn with_rest(change: impl FnOnce(&mut Timer, &RestConfig)) {
+    let Some(context) = CONTEXT.get() else { return };
+    let config = context.shared.lock().config.rest;
+    let window = TRAY_WINDOW.load(Ordering::SeqCst);
+    REST.with(|rest| {
+        let mut rest = rest.borrow_mut();
+        let timer = rest.get_or_insert_with(|| Timer::new(&config));
+        timer.sync(&config);
+        change(timer, &config);
+        rest_window::show(window, &timer.state, config.postpone_minutes);
+    });
+}
+
+fn rest_summary() -> Option<String> {
+    let config = CONTEXT.get()?.shared.lock().config.rest;
+    REST.with(|rest| rest.borrow().as_ref().and_then(|t| t.summary(&config)))
+}
+
+/// 休息提醒相关的快捷键和菜单项。
+fn on_rest_action(action: Action) {
+    match action {
+        Action::RestNow => with_rest(|t, c| t.rest_now(c)),
+        Action::ToggleRestTimer => with_rest(|t, _| t.toggle_pause()),
+        _ => {}
+    }
+}
 
 fn run() {
     // SAFETY: 标准的窗口创建和消息循环；所有字符串在调用期间有效。
@@ -144,7 +180,8 @@ fn run() {
         TRAY_WINDOW.store(window as isize, Ordering::SeqCst);
         update_icon(window, NIM_ADD);
         register_hotkeys(window);
-        SetTimer(window, 1, 3000, None);
+        SetTimer(window, TIMER_ICON, 3000, None);
+        SetTimer(window, TIMER_REST, 1000, None);
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             TranslateMessage(&message);
@@ -171,6 +208,10 @@ unsafe fn update_icon(window: HWND, action: u32) {
         } else {
             "暖屏  已暂停".to_string()
         }
+    };
+    let tip = match rest_summary() {
+        Some(rest) => format!("{tip}\n{rest}"),
+        None => tip,
     };
     let mut data = icon_data(window);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -237,6 +278,7 @@ unsafe fn show_menu(window: HWND, context: &Context) {
     let add = |flags, id, text: &str| AppendMenuW(menu, flags, id, wide(text).as_ptr());
     add(MF_STRING, CMD_OPEN, "打开设置");
     add(MF_STRING, CMD_TOGGLE, if enabled { "暂停" } else { "恢复" });
+    add(MF_STRING, CMD_REST, "立即休息");
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     for (i, p) in PRESETS.iter().enumerate() {
         let check = if preset == Some(i) { MF_CHECKED } else { 0 };
@@ -258,6 +300,7 @@ unsafe fn show_menu(window: HWND, context: &Context) {
         CMD_OPEN => open_window(),
         CMD_TOGGLE => context.shared.update(|c| c.enabled = !c.enabled),
         CMD_QUIT => quit(),
+        CMD_REST => on_rest_action(Action::RestNow),
         n if n >= CMD_PRESET && n < CMD_PRESET + PRESETS.len() => {
             let p = &PRESETS[n - CMD_PRESET];
             context.shared.update(|c| {
@@ -278,7 +321,17 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             WM_RBUTTONUP => show_menu(window, context),
             _ => {}
         },
+        WM_TIMER if wparam == TIMER_REST => with_rest(|t, c| {
+            let tick =
+                Tick { seconds: 1, idle_seconds: win::idle_seconds(), fullscreen: win::fullscreen_busy() };
+            t.tick(c, tick);
+        }),
         WM_TIMER => update_icon(window, NIM_MODIFY),
+        WM_REST_CHOICE => with_rest(|t, c| match wparam {
+            CHOICE_POSTPONE => t.postpone(c),
+            CHOICE_SKIP => t.skip(c),
+            _ => {}
+        }),
         WM_SYNC_HOTKEYS => register_hotkeys(window),
         WM_HOTKEY => {
             if let Some(action) = wparam.checked_sub(1).and_then(|i| Action::ALL.get(i)) {
