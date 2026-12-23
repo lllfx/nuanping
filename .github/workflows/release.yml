@@ -19,6 +19,5 @@ jobs:
         run: >
           gh release create "$GITHUB_REF_NAME"
           target/release/nuanping.exe
-          target/release/nuanping-cli.exe
           --title "暖屏 $GITHUB_REF_NAME"
-          --notes "下载 nuanping.exe 直接运行；nuanping-cli.exe 是命令行版。"
+          --notes "下载 nuanping.exe 直接运行。"
