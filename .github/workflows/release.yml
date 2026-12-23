@@ -1,0 +1,24 @@
+name: release
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --lib --locked
+      - run: cargo build --release --locked
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME"
+          target/release/nuanping.exe
+          target/release/nuanping-cli.exe
+          --title "暖屏 $GITHUB_REF_NAME"
+          --notes "下载 nuanping.exe 直接运行；nuanping-cli.exe 是命令行版。"
