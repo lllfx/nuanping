@@ -274,6 +274,10 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             WM_KEYDOWN if window == v.rest && wparam == VK_ESCAPE as usize => {
                 PostMessageW(v.owner, WM_REST_CHOICE, CHOICE_SKIP, 0);
             }
+            // Alt+F4 等于跳过；不能让系统销毁窗口，否则以后的休息都显示不出来。
+            WM_CLOSE => {
+                PostMessageW(v.owner, WM_REST_CHOICE, CHOICE_SKIP, 0);
+            }
             WM_ERASEBKGND => return Some(1),
             _ => return None,
         }

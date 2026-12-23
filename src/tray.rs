@@ -6,16 +6,17 @@ use crate::rest::{RestConfig, Tick, Timer};
 use crate::rest_window::{self, CHOICE_POSTPONE, CHOICE_SKIP, WM_REST_CHOICE};
 use crate::shortcut::Action;
 use crate::win::{self, wide};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -55,9 +56,46 @@ const CMD_REST: usize = 4;
 const TIMER_ICON: usize = 1;
 const TIMER_REST: usize = 2;
 
+/// 休息画面期间临时注册的 Esc 热键编号（不与动作编号 1..=9 重叠）。
+const KEY_REST_ESCAPE: i32 = 100;
+
 thread_local! {
     /// 休息计时只在托盘线程里推进和读取。
     static REST: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    /// 上一次推进休息计时的墙钟时间；墙钟在电脑睡眠时也在走，睡眠的空档会被算成离开。
+    static LAST_TICK: Cell<Option<SystemTime>> = const { Cell::new(None) };
+    static ESCAPE_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 距上次推进过了多少整秒（余下的零头留到下次）。
+fn elapsed_seconds() -> u64 {
+    let now = SystemTime::now();
+    LAST_TICK.with(|last| {
+        let Some(previous) = last.get() else {
+            last.set(Some(now));
+            return 0;
+        };
+        // 系统时间被往回调时从头算起。
+        let Ok(gap) = now.duration_since(previous) else {
+            last.set(Some(now));
+            return 0;
+        };
+        let seconds = gap.as_secs();
+        last.set(Some(previous + Duration::from_secs(seconds)));
+        seconds
+    })
+}
+
+/// 休息画面期间把 Esc 注册成全局热键：休息画面不一定拿得到键盘焦点。
+unsafe fn sync_rest_escape(window: HWND, resting: bool) {
+    ESCAPE_REGISTERED.with(|on| {
+        if resting && !on.get() {
+            on.set(RegisterHotKey(window, KEY_REST_ESCAPE, 0, VK_ESCAPE as u32) != 0);
+        } else if !resting && on.get() {
+            UnregisterHotKey(window, KEY_REST_ESCAPE);
+            on.set(false);
+        }
+    });
 }
 const CMD_PRESET: usize = 100;
 
@@ -131,6 +169,10 @@ fn with_rest(change: impl FnOnce(&mut Timer, &RestConfig)) {
         timer.sync(&config);
         change(timer, &config);
         rest_window::show(window, &timer.state, config.postpone_minutes);
+        // SAFETY: 托盘窗口句柄来自本线程创建的窗口。
+        unsafe {
+            sync_rest_escape(window as HWND, matches!(timer.state, crate::rest::State::Resting { .. }))
+        };
     });
 }
 
@@ -240,10 +282,13 @@ unsafe fn register_hotkeys(window: HWND) {
         let shortcuts = context.shared.lock().config.shortcuts.clone();
         for (i, action) in Action::ALL.iter().enumerate() {
             let Some(s) = shortcuts.get(*action) else { continue };
-            let modifiers = [(s.ctrl, MOD_CONTROL), (s.alt, MOD_ALT), (s.shift, MOD_SHIFT)]
-                .iter()
-                .filter(|(on, _)| *on)
-                .fold(MOD_NOREPEAT, |m, (_, flag)| m | flag);
+            // 调亮度、色温按住可以连续调，其余动作按住只触发一次。
+            let nudge = matches!(action, Action::Brighter | Action::Darker | Action::Cooler | Action::Warmer);
+            let modifiers =
+                [(s.ctrl, MOD_CONTROL), (s.alt, MOD_ALT), (s.shift, MOD_SHIFT), (!nudge, MOD_NOREPEAT)]
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .fold(0, |m, (_, flag)| m | flag);
             if RegisterHotKey(window, i as i32 + 1, modifiers, s.vk() as u32) == 0 {
                 failed.push(*action);
             }
@@ -321,11 +366,21 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             WM_RBUTTONUP => show_menu(window, context),
             _ => {}
         },
-        WM_TIMER if wparam == TIMER_REST => with_rest(|t, c| {
-            let tick =
-                Tick { seconds: 1, idle_seconds: win::idle_seconds(), fullscreen: win::fullscreen_busy() };
-            t.tick(c, tick);
-        }),
+        WM_TIMER if wparam == TIMER_REST => {
+            let seconds = elapsed_seconds();
+            if seconds > 0 {
+                with_rest(|t, c| {
+                    t.tick(
+                        c,
+                        Tick {
+                            seconds,
+                            idle_seconds: win::idle_seconds(),
+                            fullscreen: win::fullscreen_busy(),
+                        },
+                    )
+                });
+            }
+        }
         WM_TIMER => update_icon(window, NIM_MODIFY),
         WM_REST_CHOICE => with_rest(|t, c| match wparam {
             CHOICE_POSTPONE => t.postpone(c),
@@ -333,6 +388,7 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             _ => {}
         }),
         WM_SYNC_HOTKEYS => register_hotkeys(window),
+        WM_HOTKEY if wparam as i32 == KEY_REST_ESCAPE => with_rest(|t, c| t.skip(c)),
         WM_HOTKEY => {
             if let Some(action) = wparam.checked_sub(1).and_then(|i| Action::ALL.get(i)) {
                 on_hotkey(context, *action);

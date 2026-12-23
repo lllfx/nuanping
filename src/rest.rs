@@ -68,17 +68,21 @@ impl Timer {
         Timer { state, paused: false }
     }
 
+    /// `tick.seconds` 是距上次推进的真实秒数；一次隔了很久（电脑睡眠）也算离开过。
     pub fn tick(&mut self, config: &RestConfig, tick: Tick) {
-        if self.paused {
+        // 暂停只冻结工作计时；已经出现的预告和休息照常倒数、照常结束。
+        if self.paused && matches!(self.state, State::Working { .. }) {
             return;
         }
-        let away = tick.idle_seconds >= AWAY_SECONDS;
+        let away = tick.idle_seconds >= AWAY_SECONDS || tick.seconds >= AWAY_SECONDS;
+        let due = (config.work_minutes as u64 * 60).saturating_sub(WARNING_SECONDS);
         self.state = match self.state {
             State::Off => State::Off,
             State::Working { .. } | State::Warning { .. } if away => State::Working { elapsed: 0 },
+            // 预告期间进入全屏：先不休息，全屏结束后重新预告。
+            State::Warning { .. } if tick.fullscreen => State::Working { elapsed: due },
             State::Working { elapsed } => {
                 let elapsed = elapsed + tick.seconds;
-                let due = (config.work_minutes as u64 * 60).saturating_sub(WARNING_SECONDS);
                 if elapsed >= due && !tick.fullscreen {
                     State::Warning { remaining: WARNING_SECONDS }
                 } else {
@@ -128,11 +132,12 @@ impl Timer {
     pub fn rest_now(&mut self, config: &RestConfig) {
         let then_off = matches!(self.state, State::Off | State::Resting { then_off: true, .. });
         self.state = State::Resting { remaining: config.rest_seconds as u64, then_off };
+        self.paused = false;
     }
 
     /// 暂停或恢复计时；提醒关闭时什么也不做。
     pub fn toggle_pause(&mut self) {
-        if self.state != State::Off {
+        if !matches!(self.state, State::Off | State::Resting { then_off: true, .. }) {
             self.paused = !self.paused;
         }
     }
@@ -185,17 +190,24 @@ mod tests {
         Tick { seconds, idle_seconds: 0, fullscreen: false }
     }
 
+    /// 像托盘线程一样每秒推进一次。
+    fn run(x: &mut Timer, c: &RestConfig, seconds: u64, fullscreen: bool) {
+        for _ in 0..seconds {
+            x.tick(c, Tick { seconds: 1, idle_seconds: 0, fullscreen });
+        }
+    }
+
     #[test]
     fn warns_30s_before_then_rests_then_restarts() {
         let c = on();
         let mut x = Timer::new(&c);
-        x.tick(&c, t(20 * 60 - 31));
+        run(&mut x, &c, 20 * 60 - 31, false);
         assert!(matches!(x.state, State::Working { .. }));
         x.tick(&c, t(1));
         assert_eq!(x.state, State::Warning { remaining: 30 });
-        x.tick(&c, t(30));
+        run(&mut x, &c, 30, false);
         assert_eq!(x.state, State::Resting { remaining: 20, then_off: false });
-        x.tick(&c, t(20));
+        run(&mut x, &c, 20, false);
         assert_eq!(x.state, State::Working { elapsed: 0 });
     }
 
@@ -203,7 +215,7 @@ mod tests {
     fn postpone_gives_back_postpone_minutes() {
         let c = on();
         let mut x = Timer::new(&c);
-        x.tick(&c, t(20 * 60 - 30));
+        run(&mut x, &c, 20 * 60 - 30, false);
         x.postpone(&c);
         assert_eq!(x.state, State::Working { elapsed: 17 * 60 });
     }
@@ -212,7 +224,7 @@ mod tests {
     fn skip_starts_a_new_work_period() {
         let c = on();
         let mut x = Timer::new(&c);
-        x.tick(&c, t(20 * 60));
+        run(&mut x, &c, 20 * 60, false);
         x.skip(&c);
         assert_eq!(x.state, State::Working { elapsed: 0 });
     }
@@ -221,7 +233,7 @@ mod tests {
     fn away_resets_and_long_gap_counts_as_rest() {
         let c = on();
         let mut x = Timer::new(&c);
-        x.tick(&c, t(15 * 60));
+        run(&mut x, &c, 15 * 60, false);
         x.tick(&c, Tick { seconds: 3600, idle_seconds: 3600, fullscreen: false });
         assert_eq!(x.state, State::Working { elapsed: 0 });
     }
@@ -230,7 +242,7 @@ mod tests {
     fn fullscreen_holds_the_break_until_it_ends() {
         let c = on();
         let mut x = Timer::new(&c);
-        x.tick(&c, Tick { seconds: 25 * 60, idle_seconds: 0, fullscreen: true });
+        run(&mut x, &c, 25 * 60, true);
         assert!(matches!(x.state, State::Working { .. }));
         x.tick(&c, t(1));
         assert_eq!(x.state, State::Warning { remaining: 30 });
@@ -241,11 +253,66 @@ mod tests {
         let c = on();
         let mut x = Timer::new(&c);
         x.toggle_pause();
-        x.tick(&c, t(3600));
+        run(&mut x, &c, 3600, false);
         assert_eq!(x.state, State::Working { elapsed: 0 });
         x.toggle_pause();
-        x.tick(&c, t(60));
+        run(&mut x, &c, 60, false);
         assert_eq!(x.state, State::Working { elapsed: 60 });
+    }
+
+    #[test]
+    fn pause_freezes_only_work_time() {
+        let c = on();
+        let mut x = Timer::new(&c);
+        run(&mut x, &c, 20 * 60 - 30, false);
+        x.toggle_pause();
+        run(&mut x, &c, 30, false);
+        assert_eq!(x.state, State::Resting { remaining: 20, then_off: false });
+        run(&mut x, &c, 20, false);
+        assert_eq!(x.state, State::Working { elapsed: 0 });
+    }
+
+    #[test]
+    fn rest_now_clears_pause_and_closes_on_time() {
+        let c = on();
+        let mut x = Timer::new(&c);
+        x.toggle_pause();
+        x.rest_now(&c);
+        assert!(!x.paused);
+        run(&mut x, &c, 20, false);
+        assert_eq!(x.state, State::Working { elapsed: 0 });
+    }
+
+    #[test]
+    fn pause_does_nothing_for_a_manual_rest_while_off() {
+        let c = RestConfig::default();
+        let mut x = Timer::new(&c);
+        x.rest_now(&c);
+        x.toggle_pause();
+        assert!(!x.paused);
+        run(&mut x, &c, 20, false);
+        assert_eq!(x.state, State::Off);
+    }
+
+    #[test]
+    fn a_long_gap_without_idle_still_counts_as_away() {
+        let c = on();
+        let mut x = Timer::new(&c);
+        run(&mut x, &c, 19 * 60, false);
+        x.tick(&c, t(8 * 3600));
+        assert_eq!(x.state, State::Working { elapsed: 0 });
+    }
+
+    #[test]
+    fn going_fullscreen_during_the_warning_holds_the_break() {
+        let c = on();
+        let mut x = Timer::new(&c);
+        run(&mut x, &c, 20 * 60 - 30, false);
+        assert_eq!(x.state, State::Warning { remaining: 30 });
+        x.tick(&c, Tick { seconds: 1, idle_seconds: 0, fullscreen: true });
+        assert!(matches!(x.state, State::Working { .. }));
+        x.tick(&c, t(1));
+        assert_eq!(x.state, State::Warning { remaining: 30 });
     }
 
     #[test]
@@ -255,7 +322,7 @@ mod tests {
         assert_eq!(x.state, State::Off);
         x.rest_now(&c);
         assert_eq!(x.state, State::Resting { remaining: 20, then_off: true });
-        x.tick(&c, t(20));
+        run(&mut x, &c, 20, false);
         assert_eq!(x.state, State::Off);
         x.rest_now(&c);
         x.skip(&c);
@@ -275,7 +342,7 @@ mod tests {
     fn summary_text() {
         let c = on();
         let mut x = Timer::new(&c);
-        x.tick(&c, t(8 * 60));
+        run(&mut x, &c, 8 * 60, false);
         assert_eq!(x.summary(&c).as_deref(), Some("12 分钟后休息"));
         x.toggle_pause();
         assert_eq!(x.summary(&c).as_deref(), Some("休息计时已暂停"));
