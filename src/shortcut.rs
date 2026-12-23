@@ -150,6 +150,12 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
+    /// 由录入到的修饰键和按键名组成；没有修饰键或按键不受支持时返回 None。
+    pub fn from_parts(ctrl: bool, alt: bool, shift: bool, key: &str) -> Option<Shortcut> {
+        let key = KEYS.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))?.0;
+        (ctrl || alt || shift).then_some(Shortcut { ctrl, alt, shift, key })
+    }
+
     pub fn vk(&self) -> u16 {
         KEYS.iter().find(|(name, _)| *name == self.key).map_or(0, |(_, vk)| *vk)
     }
@@ -168,18 +174,11 @@ impl FromStr for Shortcut {
                 "ctrl" => ctrl = true,
                 "alt" => alt = true,
                 "shift" => shift = true,
-                _ if key.is_none() => {
-                    key = Some(
-                        KEYS.iter().find(|(name, _)| name.eq_ignore_ascii_case(part)).ok_or(ParseError)?.0,
-                    )
-                }
+                _ if key.is_none() => key = Some(part),
                 _ => return Err(ParseError),
             }
         }
-        match key {
-            Some(key) if ctrl || alt || shift => Ok(Shortcut { ctrl, alt, shift, key }),
-            _ => Err(ParseError),
-        }
+        Shortcut::from_parts(ctrl, alt, shift, key.ok_or(ParseError)?).ok_or(ParseError)
     }
 }
 
@@ -264,6 +263,14 @@ mod tests {
     fn rejects_bare_keys_and_unknown_names() {
         assert!("PageUp".parse::<Shortcut>().is_err());
         assert!("Ctrl+Alt+Banana".parse::<Shortcut>().is_err());
+    }
+
+    #[test]
+    fn builds_from_recorded_parts() {
+        let s = Shortcut::from_parts(true, false, true, "pagedown").unwrap();
+        assert_eq!(s.to_string(), "Ctrl+Shift+PageDown");
+        assert!(Shortcut::from_parts(false, false, false, "K").is_none());
+        assert!(Shortcut::from_parts(true, true, false, "Escape").is_none());
     }
 
     #[test]

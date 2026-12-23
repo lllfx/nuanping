@@ -4,6 +4,7 @@ use crate::color::{Setting, MIN_BRIGHTNESS};
 use crate::config::{Config, DaySource, Method, Mode, CITIES, DAY_NIGHT_KELVIN, PRESETS, SLEEP_KELVIN};
 use crate::engine::{Shared, Status};
 use crate::schedule::{self, Daylight, Now, Phase};
+use crate::shortcut::{Action, Shortcut};
 use crate::{tray, win};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -21,6 +22,7 @@ const MUTED: Color32 = Color32::from_rgb(0x5A, 0x66, 0x78);
 const AMBER: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x30);
 const AMBER_SOFT: Color32 = Color32::from_rgb(0xFD, 0xEE, 0xD8);
 const ON_DARK: Color32 = Color32::from_rgb(0xC3, 0xCC, 0xD8);
+const WARNING: Color32 = Color32::from_rgb(0xA8, 0x3A, 0x1E);
 const PAD: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,6 +47,8 @@ struct App {
     autostart: bool,
     unsaved: bool,
     reveal: bool,
+    /// 正在为这个动作录入快捷键。
+    recording: Option<Action>,
 }
 
 /// 打开窗口，直到它被关闭才返回。
@@ -71,6 +75,7 @@ pub fn show(shared: Arc<Shared>) {
                 autostart: win::autostart_enabled(),
                 unsaved: false,
                 reveal: false,
+                recording: None,
             }))
         }),
     );
@@ -173,6 +178,7 @@ impl eframe::App for App {
         };
         let mut config = before.clone();
         let now = win::now();
+        let recorded = self.record_shortcut(ctx, &mut config);
 
         egui::TopBottomPanel::top("header")
             .frame(egui::Frame::NONE.fill(INK))
@@ -206,6 +212,11 @@ impl eframe::App for App {
             drop(state);
             self.shared.notify();
         }
+        if recorded {
+            tray::pause_hotkeys(false);
+        } else if config.shortcuts != before.shortcuts {
+            tray::sync_hotkeys();
+        }
         if self.unsaved && !ctx.input(|i| i.pointer.any_down()) {
             self.unsaved = false;
             self.save_config();
@@ -215,11 +226,66 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if self.recording.take().is_some() {
+            tray::pause_hotkeys(false);
+        }
         self.save_config();
     }
 }
 
 impl App {
+    /// 录入中：取第一个带 Ctrl/Alt/Shift 的按键，Esc 取消。录入结束时返回 true。
+    fn record_shortcut(&mut self, ctx: &egui::Context, config: &mut Config) -> bool {
+        let Some(action) = self.recording else { return false };
+        let pressed = ctx.input_mut(|i| {
+            let found = i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            });
+            // 录入期间按键不交给其他控件。
+            i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+            found
+        });
+        let Some((key, m)) = pressed else { return false };
+        if key == egui::Key::Escape {
+            self.recording = None;
+            return true;
+        }
+        let Some(shortcut) = Shortcut::from_parts(m.ctrl, m.alt, m.shift, key.name()) else { return false };
+        config.shortcuts.assign(action, Some(shortcut));
+        self.recording = None;
+        true
+    }
+
+    fn shortcut_rows(&mut self, ui: &mut Ui, c: &mut Config) {
+        ui.label("快捷键");
+        let failed = tray::HOTKEY_FAILED.lock().map(|f| f.clone()).unwrap_or_default();
+        for action in Action::ALL {
+            ui.horizontal(|ui| {
+                ui.label(action.label());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let current = c.shortcuts.get(action);
+                    if current.is_some() && ui.small_button("清除").clicked() {
+                        c.shortcuts.assign(action, None);
+                    }
+                    let text = if self.recording == Some(action) {
+                        "请按组合键…".to_string()
+                    } else {
+                        current.map_or_else(|| "未设置".to_string(), |s| s.to_string())
+                    };
+                    if ui.button(text).clicked() && self.recording.is_none() {
+                        self.recording = Some(action);
+                        tray::pause_hotkeys(true);
+                    }
+                });
+            });
+            if failed.contains(&action) {
+                ui.label(RichText::new("被其他程序占用，没有生效").color(WARNING).size(13.0));
+            }
+        }
+        note(ui, "点击后按下组合键，需包含 Ctrl、Alt 或 Shift；Esc 取消。");
+    }
+
     fn save_config(&self) {
         let config = self.shared.lock().config.clone();
         let _ = config.save();
@@ -341,6 +407,7 @@ impl App {
             if switch_row(ui, "开机时在托盘启动", &mut on) && win::set_autostart(on) {
                 app.autostart = on;
             }
+            app.shortcut_rows(ui, c);
             ui.label("调色方式");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut c.method, Method::Filter, "系统滤镜");

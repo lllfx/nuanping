@@ -2,16 +2,17 @@
 
 use crate::config::PRESETS;
 use crate::engine::Shared;
+use crate::shortcut::Action;
 use crate::win::wide;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_END, VK_NEXT, VK_PRIOR,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -35,8 +36,10 @@ static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 设置窗口是否开着，由主线程维护。
 pub static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
-/// 快捷键被其他程序占用。
-pub static HOTKEY_CONFLICT: AtomicBool = AtomicBool::new(false);
+/// 注册失败（多半被其他程序占用）的动作。
+pub static HOTKEY_FAILED: Mutex<Vec<Action>> = Mutex::new(Vec::new());
+/// 设置窗口正在录入快捷键：先全部注销，否则按下已注册的组合会被系统拦走。
+static HOTKEYS_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// build.rs 写入的图标编号（Win32 用“小整数指针”表示资源编号）。
 const ICON_RESOURCE: usize = 1;
@@ -46,9 +49,6 @@ const CMD_OPEN: usize = 1;
 const CMD_TOGGLE: usize = 2;
 const CMD_QUIT: usize = 3;
 const CMD_PRESET: usize = 100;
-const KEY_TOGGLE: i32 = 1;
-const KEY_BRIGHTER: i32 = 2;
-const KEY_DARKER: i32 = 3;
 
 pub fn spawn(shared: Arc<Shared>, sender: Sender<Message>) {
     let _ = CONTEXT.set(Context { shared, sender });
@@ -102,6 +102,15 @@ pub fn sync_hotkeys() {
         unsafe { PostMessageW(window, WM_SYNC_HOTKEYS, 0, 0) };
     }
 }
+
+/// 录入快捷键期间暂停全部全局快捷键，录完恢复。
+pub fn pause_hotkeys(paused: bool) {
+    HOTKEYS_PAUSED.store(paused, Ordering::SeqCst);
+    sync_hotkeys();
+}
+
+/// 休息提醒相关的快捷键，由休息计时接手。
+fn on_rest_action(_action: Action) {}
 
 fn run() {
     // SAFETY: 标准的窗口创建和消息循环；所有字符串在调用期间有效。
@@ -179,16 +188,41 @@ unsafe fn update_icon(window: HWND, action: u32) {
     Shell_NotifyIconW(action, &data);
 }
 
+/// 热键编号：动作在 `Action::ALL` 中的位置 + 1。
 unsafe fn register_hotkeys(window: HWND) {
-    let keys = [(KEY_TOGGLE, VK_END), (KEY_BRIGHTER, VK_PRIOR), (KEY_DARKER, VK_NEXT)];
-    for (id, _) in keys {
-        UnregisterHotKey(window, id);
+    let Some(context) = CONTEXT.get() else { return };
+    for id in 1..=Action::ALL.len() {
+        UnregisterHotKey(window, id as i32);
     }
-    let mut conflict = false;
-    for (id, key) in keys {
-        conflict |= RegisterHotKey(window, id, MOD_CONTROL | MOD_ALT, key as u32) == 0;
+    let mut failed = Vec::new();
+    if !HOTKEYS_PAUSED.load(Ordering::SeqCst) {
+        let shortcuts = context.shared.lock().config.shortcuts.clone();
+        for (i, action) in Action::ALL.iter().enumerate() {
+            let Some(s) = shortcuts.get(*action) else { continue };
+            let modifiers = [(s.ctrl, MOD_CONTROL), (s.alt, MOD_ALT), (s.shift, MOD_SHIFT)]
+                .iter()
+                .filter(|(on, _)| *on)
+                .fold(MOD_NOREPEAT, |m, (_, flag)| m | flag);
+            if RegisterHotKey(window, i as i32 + 1, modifiers, s.vk() as u32) == 0 {
+                failed.push(*action);
+            }
+        }
     }
-    HOTKEY_CONFLICT.store(conflict, Ordering::SeqCst);
+    *HOTKEY_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = failed;
+}
+
+fn on_hotkey(context: &Context, action: Action) {
+    let phase = context.shared.lock().status.phase;
+    match action {
+        Action::Toggle => context.shared.update(|c| c.enabled = !c.enabled),
+        Action::Brighter => context.shared.update(|c| c.nudge_brightness(phase, 5)),
+        Action::Darker => context.shared.update(|c| c.nudge_brightness(phase, -5)),
+        Action::Cooler => context.shared.update(|c| c.nudge_kelvin(phase, 500)),
+        Action::Warmer => context.shared.update(|c| c.nudge_kelvin(phase, -500)),
+        Action::CycleMode => context.shared.update(|c| c.mode = c.mode.next()),
+        Action::Quit => quit(),
+        Action::RestNow | Action::ToggleRestTimer => on_rest_action(action),
+    }
 }
 
 unsafe fn show_menu(window: HWND, context: &Context) {
@@ -247,12 +281,9 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
         WM_TIMER => update_icon(window, NIM_MODIFY),
         WM_SYNC_HOTKEYS => register_hotkeys(window),
         WM_HOTKEY => {
-            let phase = context.shared.lock().status.phase;
-            context.shared.update(|c| match wparam as i32 {
-                KEY_TOGGLE => c.enabled = !c.enabled,
-                KEY_BRIGHTER => c.nudge_brightness(phase, 5),
-                _ => c.nudge_brightness(phase, -5),
-            });
+            if let Some(action) = wparam.checked_sub(1).and_then(|i| Action::ALL.get(i)) {
+                on_hotkey(context, *action);
+            }
         }
         m if m == TASKBAR_CREATED.load(Ordering::SeqCst) => update_icon(window, NIM_ADD),
         _ => return DefWindowProcW(window, message, wparam, lparam),
