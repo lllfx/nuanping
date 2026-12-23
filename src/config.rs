@@ -1,6 +1,7 @@
 //! 用户设置，保存为 JSON。
 
 use crate::color::{Setting, MAX_KELVIN, MIN_BRIGHTNESS, MIN_KELVIN};
+use crate::rest::RestConfig;
 use crate::schedule::Phase;
 use crate::shortcut::Shortcuts;
 use crate::store::data_dir;
@@ -69,6 +70,7 @@ pub struct Config {
     pub sleep_transition: u32,
     pub method: Method,
     pub shortcuts: Shortcuts,
+    pub rest: RestConfig,
 }
 
 impl Default for Config {
@@ -92,6 +94,7 @@ impl Default for Config {
             sleep_transition: 40,
             method: Method::Filter,
             shortcuts: Shortcuts::default(),
+            rest: RestConfig::default(),
         }
     }
 }
@@ -161,6 +164,7 @@ impl Config {
         for t in [&mut self.bedtime, &mut self.wake, &mut self.day_start, &mut self.night_start] {
             *t = (*t).min(1439);
         }
+        self.rest = self.rest.sanitized();
         self.latitude = self.latitude.clamp(-90.0, 90.0);
         self.longitude = self.longitude.clamp(-180.0, 180.0);
         for t in [&mut self.day_transition, &mut self.night_transition, &mut self.sleep_transition] {

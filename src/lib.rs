@@ -4,6 +4,7 @@ pub mod cli;
 pub mod color;
 pub mod config;
 pub mod controller;
+pub mod rest;
 pub mod schedule;
 pub mod shortcut;
 pub mod store;
