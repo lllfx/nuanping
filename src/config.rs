@@ -45,7 +45,10 @@ pub struct Config {
     pub night_start: u32,
     pub latitude: f64,
     pub longitude: f64,
-    pub transition_minutes: u32,
+    /// 过渡时长（分钟）：白天用在白天开始，夜晚用在夜晚开始，睡眠用在入睡和起床。
+    pub day_transition: u32,
+    pub night_transition: u32,
+    pub sleep_transition: u32,
     pub method: Method,
     pub hotkeys: bool,
 }
@@ -66,7 +69,9 @@ impl Default for Config {
             night_start: 19 * 60,
             latitude: CITIES[0].1,
             longitude: CITIES[0].2,
-            transition_minutes: 40,
+            day_transition: 40,
+            night_transition: 40,
+            sleep_transition: 40,
             method: Method::Filter,
             hotkeys: true,
         }
@@ -140,7 +145,9 @@ impl Config {
         }
         self.latitude = self.latitude.clamp(-90.0, 90.0);
         self.longitude = self.longitude.clamp(-180.0, 180.0);
-        self.transition_minutes = self.transition_minutes.clamp(1, 180);
+        for t in [&mut self.day_transition, &mut self.night_transition, &mut self.sleep_transition] {
+            *t = (*t).clamp(1, 180);
+        }
         self
     }
 

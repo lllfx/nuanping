@@ -62,11 +62,16 @@ pub fn daylight(config: &Config, now: Now) -> Daylight {
 }
 
 /// 某一时刻处在 [start, end) 内的程度，0..=1，边界处平滑过渡。支持跨午夜。
-fn inside(t: f64, start: f64, end: f64, transition: f64) -> f64 {
+/// 起点和终点各用自己的过渡时长，过渡以边界为中心。
+fn inside(t: f64, start: f64, end: f64, start_transition: f64, end_transition: f64) -> f64 {
     let length = (end - start).rem_euclid(DAY);
     let x = (t - start).rem_euclid(DAY);
-    let depth = if x < length { x.min(length - x) } else { -(x - length).min(DAY - x) };
-    (0.5 + depth / transition).clamp(0.0, 1.0)
+    let value = if x < length {
+        (0.5 + x / start_transition).min(0.5 + (length - x) / end_transition)
+    } else {
+        (0.5 - (x - length) / end_transition).max(0.5 - (DAY - x) / start_transition)
+    };
+    value.clamp(0.0, 1.0)
 }
 
 /// 色温按倒数（mired）混合，人眼看起来更均匀。
@@ -87,19 +92,28 @@ pub enum Phase {
 
 /// 此刻的目标设定，以及它主要属于哪个时段。不考虑总开关。
 pub fn target(config: &Config, now: Now) -> (Setting, Phase) {
-    let transition = config.transition_minutes as f64;
+    let (day_transition, night_transition, sleep_transition) =
+        (config.day_transition as f64, config.night_transition as f64, config.sleep_transition as f64);
     let day = match config.mode {
         Mode::AlwaysDay => return (config.day, Phase::Day),
         Mode::AlwaysNight => return (config.night, Phase::Night),
         Mode::Auto => match daylight(config, now) {
             Daylight::AlwaysUp => 1.0,
             Daylight::AlwaysDown => 0.0,
-            Daylight::Normal { rise, set } => inside(now.minutes, rise, set, transition),
+            Daylight::Normal { rise, set } => {
+                inside(now.minutes, rise, set, day_transition, night_transition)
+            }
         },
     };
     let base = mix(config.night, config.day, day);
     if config.sleep_enabled {
-        let sleep = inside(now.minutes, config.bedtime as f64, config.wake as f64, transition);
+        let sleep = inside(
+            now.minutes,
+            config.bedtime as f64,
+            config.wake as f64,
+            sleep_transition,
+            sleep_transition,
+        );
         if sleep >= 0.5 {
             return (mix(base, config.sleep, sleep), Phase::Sleep);
         }
@@ -154,8 +168,35 @@ mod tests {
     }
 
     #[test]
+    fn each_boundary_uses_its_own_transition() {
+        let c = Config { day_transition: 20, night_transition: 120, ..Config::default() };
+        // 白天开始 7:00，过渡 20 分钟：6:50 之前全是夜晚，7:10 之后全是白天。
+        assert_eq!(target(&c, at(6.0 * 60.0 + 49.0)).0, c.night);
+        assert_eq!(target(&c, at(7.0 * 60.0 + 11.0)).0, c.day);
+        // 夜晚开始 19:00，过渡 120 分钟：18:00 时刚开始变，20:00 才完全是夜晚。
+        assert_eq!(target(&c, at(17.0 * 60.0 + 59.0)).0, c.day);
+        assert_ne!(target(&c, at(19.0 * 60.0 + 30.0)).0, c.night);
+        assert_eq!(target(&c, at(20.0 * 60.0 + 1.0)).0, c.night);
+    }
+
+    #[test]
+    fn sleep_transition_applies_at_bedtime_and_wake() {
+        let c = Config { sleep_enabled: true, sleep_transition: 10, ..Config::default() };
+        // 入睡 23:00、起床 6:30，各自前后 5 分钟过渡。
+        assert_eq!(target(&c, at(23.0 * 60.0 + 6.0)).0, c.sleep);
+        assert_eq!(target(&c, at(6.0 * 60.0 + 24.0)).0, c.sleep);
+        assert_eq!(target(&c, at(6.0 * 60.0 + 36.0)).1, Phase::Night);
+    }
+
+    #[test]
     fn no_sudden_jumps_all_day() {
-        let c = Config { sleep_enabled: true, ..Config::default() };
+        let c = Config {
+            sleep_enabled: true,
+            day_transition: 20,
+            night_transition: 120,
+            sleep_transition: 60,
+            ..Config::default()
+        };
         let mut last = target(&c, at(0.0)).0;
         for m in 1..=1440 {
             let now = target(&c, at((m % 1440) as f64)).0;

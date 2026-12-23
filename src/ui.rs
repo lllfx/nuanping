@@ -310,6 +310,7 @@ impl App {
                     format!("{v:.0}%")
                 });
                 app.preview(&r, c.sleep);
+                slider(ui, "过渡", &mut c.sleep_transition, 5..=120, 5.0, |v| format!("{v:.0} 分钟"));
             });
         });
 
@@ -334,7 +335,8 @@ impl App {
                     note(ui, "位置只保存在本机，不会联网查询。");
                 }
             }
-            slider(ui, "过渡", &mut c.transition_minutes, 5..=120, 5.0, |v| format!("{v:.0} 分钟"));
+            slider(ui, "白天过渡", &mut c.day_transition, 5..=120, 5.0, |v| format!("{v:.0} 分钟"));
+            slider(ui, "夜晚过渡", &mut c.night_transition, 5..=120, 5.0, |v| format!("{v:.0} 分钟"));
         });
 
         let summary = if self.autostart { "开机启动" } else { "" };
