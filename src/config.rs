@@ -1,15 +1,33 @@
 //! 用户设置，保存为 JSON。
 
 use crate::color::{Setting, MAX_KELVIN, MIN_BRIGHTNESS, MIN_KELVIN};
+use crate::schedule::Phase;
+use crate::shortcut::Shortcuts;
 use crate::store::data_dir;
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 use std::{fs, io};
+
+/// 设置窗口色温滑块的范围；快捷键调色温也不越过它，否则打开设置窗口时会被滑块改回去。
+pub const DAY_NIGHT_KELVIN: RangeInclusive<u32> = 2000..=6500;
+pub const SLEEP_KELVIN: RangeInclusive<u32> = 1700..=4500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Mode {
     Auto,
     AlwaysDay,
     AlwaysNight,
+}
+
+impl Mode {
+    /// 自动 → 始终白天 → 始终夜晚 → 自动。
+    pub fn next(self) -> Mode {
+        match self {
+            Mode::Auto => Mode::AlwaysDay,
+            Mode::AlwaysDay => Mode::AlwaysNight,
+            Mode::AlwaysNight => Mode::Auto,
+        }
+    }
 }
 
 /// 白天和夜晚怎么划分。
@@ -50,7 +68,7 @@ pub struct Config {
     pub night_transition: u32,
     pub sleep_transition: u32,
     pub method: Method,
-    pub hotkeys: bool,
+    pub shortcuts: Shortcuts,
 }
 
 impl Default for Config {
@@ -73,7 +91,7 @@ impl Default for Config {
             night_transition: 40,
             sleep_transition: 40,
             method: Method::Filter,
-            hotkeys: true,
+            shortcuts: Shortcuts::default(),
         }
     }
 }
@@ -151,6 +169,27 @@ impl Config {
         self
     }
 
+    fn phase_setting(&mut self, phase: Phase) -> &mut Setting {
+        match phase {
+            Phase::Day => &mut self.day,
+            Phase::Night => &mut self.night,
+            Phase::Sleep => &mut self.sleep,
+        }
+    }
+
+    /// 调整当前时段的亮度。
+    pub fn nudge_brightness(&mut self, phase: Phase, delta: i32) {
+        let s = self.phase_setting(phase);
+        s.brightness = (s.brightness as i32 + delta).clamp(MIN_BRIGHTNESS as i32, 100) as u32;
+    }
+
+    /// 调整当前时段的色温，夹在该时段滑块的范围内。
+    pub fn nudge_kelvin(&mut self, phase: Phase, delta: i32) {
+        let range = if phase == Phase::Sleep { SLEEP_KELVIN } else { DAY_NIGHT_KELVIN };
+        let s = self.phase_setting(phase);
+        s.kelvin = (s.kelvin as i32 + delta).clamp(*range.start() as i32, *range.end() as i32) as u32;
+    }
+
     pub fn preset(&self) -> Option<usize> {
         PRESETS.iter().position(|p| p.day == self.day && p.night == self.night)
     }
@@ -167,6 +206,46 @@ mod tests {
         assert_eq!(c.day, Config::default().day);
         let text = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn old_config_keeps_settings() {
+        let text = r#"{"hotkeys":false,"transition_minutes":60,"night":{"kelvin":4400,"brightness":85}}"#;
+        let c: Config = serde_json::from_str(text).unwrap();
+        assert_eq!(c.night, Setting { kelvin: 4400, brightness: 85 });
+        assert_eq!(c.shortcuts, Shortcuts::default());
+    }
+
+    #[test]
+    fn kelvin_nudge_stays_in_slider_range() {
+        let mut c = Config::default();
+        c.night.kelvin = 6300;
+        c.nudge_kelvin(Phase::Night, 500);
+        assert_eq!(c.night.kelvin, 6500);
+        c.sleep.kelvin = 1900;
+        c.nudge_kelvin(Phase::Sleep, -500);
+        assert_eq!(c.sleep.kelvin, 1700);
+        c.day.kelvin = 2200;
+        c.nudge_kelvin(Phase::Day, -500);
+        assert_eq!(c.day.kelvin, 2000);
+    }
+
+    #[test]
+    fn brightness_nudge_stays_in_range() {
+        let mut c = Config::default();
+        c.day.brightness = 98;
+        c.nudge_brightness(Phase::Day, 5);
+        assert_eq!(c.day.brightness, 100);
+        c.sleep.brightness = MIN_BRIGHTNESS + 2;
+        c.nudge_brightness(Phase::Sleep, -5);
+        assert_eq!(c.sleep.brightness, MIN_BRIGHTNESS);
+    }
+
+    #[test]
+    fn mode_cycles() {
+        assert_eq!(Mode::Auto.next(), Mode::AlwaysDay);
+        assert_eq!(Mode::AlwaysDay.next(), Mode::AlwaysNight);
+        assert_eq!(Mode::AlwaysNight.next(), Mode::Auto);
     }
 
     #[test]

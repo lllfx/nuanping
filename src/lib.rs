@@ -5,6 +5,7 @@ pub mod color;
 pub mod config;
 pub mod controller;
 pub mod schedule;
+pub mod shortcut;
 pub mod store;
 
 #[cfg(windows)]

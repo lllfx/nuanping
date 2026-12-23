@@ -1,7 +1,7 @@
 //! 设置窗口。
 
 use crate::color::{Setting, MIN_BRIGHTNESS};
-use crate::config::{Config, DaySource, Method, Mode, CITIES, PRESETS};
+use crate::config::{Config, DaySource, Method, Mode, CITIES, DAY_NIGHT_KELVIN, PRESETS, SLEEP_KELVIN};
 use crate::engine::{Shared, Status};
 use crate::schedule::{self, Daylight, Now, Phase};
 use crate::{tray, win};
@@ -21,7 +21,6 @@ const MUTED: Color32 = Color32::from_rgb(0x5A, 0x66, 0x78);
 const AMBER: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x30);
 const AMBER_SOFT: Color32 = Color32::from_rgb(0xFD, 0xEE, 0xD8);
 const ON_DARK: Color32 = Color32::from_rgb(0xC3, 0xCC, 0xD8);
-const WARNING: Color32 = Color32::from_rgb(0xA8, 0x3A, 0x1E);
 const PAD: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -206,9 +205,6 @@ impl eframe::App for App {
             }
             drop(state);
             self.shared.notify();
-            if config.hotkeys != before.hotkeys {
-                tray::sync_hotkeys();
-            }
         }
         if self.unsaved && !ctx.input(|i| i.pointer.any_down()) {
             self.unsaved = false;
@@ -268,7 +264,7 @@ impl App {
         let summary = format!("{}K / {}K", c.day.kelvin, c.night.kelvin);
         self.section(ui, Section::Color, "色温", &summary, |app, ui| {
             for (name, s) in [("白天", &mut c.day), ("夜晚", &mut c.night)] {
-                let r = slider(ui, name, &mut s.kelvin, 2000..=6500, 50.0, |v| format!("{v:.0}K"));
+                let r = slider(ui, name, &mut s.kelvin, DAY_NIGHT_KELVIN, 50.0, |v| format!("{v:.0}K"));
                 app.preview(&r, *s);
             }
             ui.horizontal(|ui| {
@@ -304,7 +300,7 @@ impl App {
             ui.add_enabled_ui(c.sleep_enabled, |ui| {
                 time_slider(ui, "睡觉", &mut c.bedtime);
                 time_slider(ui, "起床", &mut c.wake);
-                let r = slider(ui, "色温", &mut c.sleep.kelvin, 1700..=4500, 50.0, |v| format!("{v:.0}K"));
+                let r = slider(ui, "色温", &mut c.sleep.kelvin, SLEEP_KELVIN, 50.0, |v| format!("{v:.0}K"));
                 app.preview(&r, c.sleep);
                 let r = slider(ui, "亮度", &mut c.sleep.brightness, MIN_BRIGHTNESS..=100, 1.0, |v| {
                     format!("{v:.0}%")
@@ -345,11 +341,6 @@ impl App {
             if switch_row(ui, "开机时在托盘启动", &mut on) && win::set_autostart(on) {
                 app.autostart = on;
             }
-            switch_row(ui, "全局快捷键", &mut c.hotkeys);
-            if c.hotkeys && tray::HOTKEY_CONFLICT.load(Ordering::SeqCst) {
-                ui.label(RichText::new("有快捷键被其他程序占用，未全部生效").color(WARNING).size(13.0));
-            }
-            note(ui, "Ctrl+Alt+PageUp / PageDown 调亮度，Ctrl+Alt+End 暂停或恢复。");
             ui.label("调色方式");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut c.method, Method::Filter, "系统滤镜");

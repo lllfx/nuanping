@@ -1,9 +1,7 @@
 //! 托盘图标、右键菜单和全局快捷键。运行在自己的线程里，只用 Win32。
 
-use crate::color::MIN_BRIGHTNESS;
-use crate::config::{Config, PRESETS};
+use crate::config::PRESETS;
 use crate::engine::Shared;
-use crate::schedule::Phase;
 use crate::win::wide;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -182,27 +180,15 @@ unsafe fn update_icon(window: HWND, action: u32) {
 }
 
 unsafe fn register_hotkeys(window: HWND) {
-    let Some(context) = CONTEXT.get() else { return };
     let keys = [(KEY_TOGGLE, VK_END), (KEY_BRIGHTER, VK_PRIOR), (KEY_DARKER, VK_NEXT)];
     for (id, _) in keys {
         UnregisterHotKey(window, id);
     }
     let mut conflict = false;
-    if context.shared.lock().config.hotkeys {
-        for (id, key) in keys {
-            conflict |= RegisterHotKey(window, id, MOD_CONTROL | MOD_ALT, key as u32) == 0;
-        }
+    for (id, key) in keys {
+        conflict |= RegisterHotKey(window, id, MOD_CONTROL | MOD_ALT, key as u32) == 0;
     }
     HOTKEY_CONFLICT.store(conflict, Ordering::SeqCst);
-}
-
-fn change_brightness(config: &mut Config, phase: Phase, delta: i32) {
-    let setting = match phase {
-        Phase::Day => &mut config.day,
-        Phase::Night => &mut config.night,
-        Phase::Sleep => &mut config.sleep,
-    };
-    setting.brightness = (setting.brightness as i32 + delta).clamp(MIN_BRIGHTNESS as i32, 100) as u32;
 }
 
 unsafe fn show_menu(window: HWND, context: &Context) {
@@ -264,8 +250,8 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             let phase = context.shared.lock().status.phase;
             context.shared.update(|c| match wparam as i32 {
                 KEY_TOGGLE => c.enabled = !c.enabled,
-                KEY_BRIGHTER => change_brightness(c, phase, 5),
-                _ => change_brightness(c, phase, -5),
+                KEY_BRIGHTER => c.nudge_brightness(phase, 5),
+                _ => c.nudge_brightness(phase, -5),
             });
         }
         m if m == TASKBAR_CREATED.load(Ordering::SeqCst) => update_icon(window, NIM_ADD),
