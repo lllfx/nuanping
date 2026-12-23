@@ -12,10 +12,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test --lib --locked
       - run: cargo build --release --locked
-      - name: Write MD5 checksum
+      - name: Write checksums
         shell: bash
         working-directory: target/release
-        run: md5sum nuanping.exe > nuanping.exe.md5
+        run: |
+          md5sum nuanping.exe > nuanping.exe.md5
+          sha256sum nuanping.exe > nuanping.exe.sha256
       - name: Publish GitHub Release
         shell: bash
         env:
@@ -24,5 +26,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME"
           target/release/nuanping.exe
           target/release/nuanping.exe.md5
+          target/release/nuanping.exe.sha256
           --title "暖屏 $GITHUB_REF_NAME"
           --notes "下载 nuanping.exe 直接运行。"
