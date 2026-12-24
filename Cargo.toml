@@ -1,6 +1,6 @@
 [package]
 name = "nuanping"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Windows 屏幕色温与亮度调节工具（护眼、减蓝光）"
 license = "MIT"
